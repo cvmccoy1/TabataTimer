@@ -4,7 +4,7 @@
 - WPF (Windows Presentation Foundation) with .NET 8
 - MVVM pattern using CommunityToolkit.Mvvm (`[ObservableProperty]`, `[RelayCommand]`)
 - XAML for UI, C# for code-behind
-- Services: `AudioService`, `TtsService`, `CallOutEngine`
+- Services: `AudioService`, `TtsService`, `CallOutEngine`, `MediaPlaybackThread`
 
 ## Key Conventions
 
@@ -51,10 +51,20 @@
 - Binding patterns: `Mode=TwoWay` with `UpdateSourceTrigger=PropertyChanged` for real-time updates
 - `BoolToVisibilityConverter` for conditional visibility (with `ConverterParameter=Invert` for negation)
 
+### Audio and TTS
+- Both `AudioService` and `TtsService` play through WPF `MediaPlayer` (routes to the default device, including HDMI/Bluetooth), each on its own `MediaPlaybackThread`: one long-lived STA thread running a `Dispatcher` loop until `Dispose`
+- Never create a `MediaPlayer` on a short-lived thread or leave it unreferenced: it needs its owning `Dispatcher` alive for events, and an unreferenced player can be garbage collected mid-sound (the old cause of cut-off audio)
+- `AudioService` writes the four beep WAVs to `%TEMP%\TabataTimer` at construction and opens one `MediaPlayer` per beep up front; playing a beep is `Stop()` + `Play()` on that reused player, so there is no per-play startup lag
+- `TtsService` caches synthesized phrases as temp WAVs (`TabataTts_*.wav`) keyed by voice + text; synthesis is serialized with a `SemaphoreSlim` because `SpeechSynthesizer` can't handle overlapping calls
+- `TtsService.Prepare(texts)` pre-synthesizes phrases in the background; `TimerWindowViewModel` calls it at construction with every call-out exercise (`*` stripped), `"Switch"` (if any `*` exercise exists) and `"Workout complete. Great job!"` — keep that list in step with any new spoken phrase
+- Active TTS players are held in `_active` until `MediaEnded`/`MediaFailed`; `Speak()` returns a task that completes when playback ends, and `Stop()` stops all active speech (used by Pause/Stop)
+- The timer tick must never `await` audio: call `_ = _tts.Speak(...)` fire-and-forget so the countdown, warning beeps and phase changes stay on the second
+- `Dispose` closes players on the playback thread before deleting temp files (players hold file locks)
+
 ## Notes
 - CallOut exercises support comma-separated multiple exercises per slot; when a slot has multiple options, `CallOutEngine.PickFromSlot` picks **randomly** using a global `_usedExercises` `HashSet<string>` shared across all slots — an option is excluded until all options in that slot have been used, then that slot's options are cleared from the set and the cycle restarts
 - TTS service uses Windows Speech API (WinRT `SpeechSynthesizer`) for exercise name announcement
-- Timer runs on background thread, UI updates via `Dispatcher`
+- The workout timer is a 1-second `DispatcherTimer` on the UI thread; audio playback runs on separate `MediaPlaybackThread`s
 - `Repeats` and `CallOutItems` are independent in Follow and Random modes (only Repeat mode constrains minimum entries)
 - Drag-drop does not allow dropping a folder into itself or into one of its own descendants (ancestor check in `IsAncestorOf`)
 - `FolderNameWindow` is a simple dialog reused for both "New Folder" and "Rename Folder"; the confirm button reads "Save Folder" or "Update Folder" accordingly
