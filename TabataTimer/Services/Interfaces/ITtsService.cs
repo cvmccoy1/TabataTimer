@@ -6,6 +6,7 @@ public interface ITtsService : IDisposable
 {
     void SetVolume(double volume);
     void SetVoice(string? voiceName);
+    void Prepare(IEnumerable<string> texts);
     Task Speak(string text);
     void Stop();
     IReadOnlyList<VoiceInformation> GetAvailableVoices();

@@ -133,9 +133,38 @@ public partial class TimerWindowViewModel : ViewModelBase, IDisposable
         _audio.SetVolume(Volume);
         _tts.SetVolume(Volume);
         _tts.SetVoice(sequence.VoiceName);
+        _tts.Prepare(GetPhrasesToPrepare());
 
         ResetDisplay();
     }
+
+    /// <summary>
+    /// Every phrase this sequence can speak, so they can be synthesized ahead of
+    /// time and play the moment they are needed.
+    /// </summary>
+    private IEnumerable<string> GetPhrasesToPrepare()
+    {
+        if (_sequence.CallOutMode != CallOutMode.Off)
+        {
+            var exercises = _sequence.CallOutList
+                .Where(slot => !string.IsNullOrWhiteSpace(slot))
+                .SelectMany(slot => slot.Split(','))
+                .Select(p => p.Trim())
+                .Where(p => p.Length > 0)
+                .ToList();
+
+            foreach (var exercise in exercises)
+                yield return exercise.TrimStart('*');
+
+            if (exercises.Any(e => e.StartsWith('*')))
+                yield return SwitchPhrase;
+        }
+
+        yield return WorkoutCompletePhrase;
+    }
+
+    private const string SwitchPhrase = "Switch";
+    private const string WorkoutCompletePhrase = "Workout complete. Great job!";
 
     // ── Partial method overrides for volume/warning beep ───────────────────────
     partial void OnVolumeChanged(double value)
@@ -218,7 +247,7 @@ public partial class TimerWindowViewModel : ViewModelBase, IDisposable
     }
 
     // ── Timer tick ──────────────────────────────────────────────────────────
-    private async void Timer_Tick(object? sender, EventArgs e)
+    private void Timer_Tick(object? sender, EventArgs e)
     {
         TotalSecondsElapsed++;
         TotalDisplay = FormatTime(TotalSecondsElapsed);
@@ -229,7 +258,7 @@ public partial class TimerWindowViewModel : ViewModelBase, IDisposable
         else if (_callOutDelaySeconds == 0)
         {
             _callOutDelaySeconds = -1;
-            await SpeakExercise();
+            SpeakExercise();
         }
 
         // Phase countdown
@@ -241,7 +270,7 @@ public partial class TimerWindowViewModel : ViewModelBase, IDisposable
         {
             // Unique ascending beep for exercises marked with *, regular beep otherwise
             if (_callOut.CurrentExerciseNeedsMidWorkBeep)
-                await _tts.Speak("Switch");
+                _ = _tts.Speak(SwitchPhrase);
                //_audio.PlayMidWorkBeep();
         }
 
@@ -300,7 +329,7 @@ public partial class TimerWindowViewModel : ViewModelBase, IDisposable
                 if (CurrentRound >= _sequence.Repeats)
                 {
                     _audio.PlayFinalBeep();
-                    _tts.Speak("Workout complete. Great job!");
+                    _ = _tts.Speak(WorkoutCompletePhrase);
                     EnterDone();
                 }
                 else
@@ -369,7 +398,7 @@ public partial class TimerWindowViewModel : ViewModelBase, IDisposable
     }
 
     // ── TTS call-out ───────────────────────────────────────────────────────
-    private async Task SpeakExercise()
+    private void SpeakExercise()
     {
         if (_sequence.CallOutMode == CallOutMode.Off) return;
 
@@ -380,7 +409,8 @@ public partial class TimerWindowViewModel : ViewModelBase, IDisposable
             string displayExercise = exercise.TrimStart('*');
             ExerciseLabel = displayExercise.ToUpperInvariant();
             ExerciseVisible = true;
-            await _tts.Speak(displayExercise);
+            // Don't await: the tick must not be held up while speech plays.
+            _ = _tts.Speak(displayExercise);
         }
     }
 

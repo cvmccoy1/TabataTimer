@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Windows.Media;
 using TabataTimer.Services.Interfaces;
@@ -7,18 +8,27 @@ namespace TabataTimer.Services
 {
     /// <summary>
     /// Text-to-Speech service using Windows.Media.SpeechSynthesis (WinRT API).
-    /// Audio playback runs on a dedicated background STA thread with a single message loop,
-    /// so only one playback runs at a time and the UI thread is never blocked.
+    /// Each phrase is synthesized once to a temporary WAV file and cached, so
+    /// phrases passed to <see cref="Prepare"/> play with no synthesis delay.
+    /// Playback runs on one long-lived STA thread that keeps every active
+    /// MediaPlayer referenced until it finishes, so audio is never cut short.
     /// </summary>
     public class TtsService : ITtsService
     {
         private readonly SpeechSynthesizer _synth;
+        private readonly SemaphoreSlim _synthLock = new(1, 1);
         private double _volume = 0.8;
-        private bool _disposed = false;
+        private volatile bool _disposed;
         private VoiceInformation? _voice;
 
-        // Playback thread's dispatcher (null until first Speak call)
-        private System.Windows.Threading.Dispatcher? _playerDispatcher;
+        // Cache of synthesized phrases: key = voice + text, value = WAV file path.
+        private readonly ConcurrentDictionary<string, Lazy<Task<string>>> _cache = new();
+
+        private readonly MediaPlaybackThread _playback = new("TtsService.Playback");
+
+        // Players currently playing, with the task that completes when each ends.
+        // Only touched on the playback thread.
+        private readonly Dictionary<MediaPlayer, TaskCompletionSource> _active = [];
 
         public TtsService() => _synth = new SpeechSynthesizer();
 
@@ -44,8 +54,30 @@ namespace TabataTimer.Services
             => [.. SpeechSynthesizer.AllVoices];
 
         /// <summary>
-        /// Speak text asynchronously on a dedicated background thread.
-        /// Fire-and-forget: overlapping calls will naturally cut off the previous audio.
+        /// Synthesize phrases in the background so later <see cref="Speak"/> calls
+        /// for them start playing immediately.
+        /// </summary>
+        public void Prepare(IEnumerable<string> texts)
+        {
+            var phrases = texts
+                .Select(t => t?.Trim() ?? "")
+                .Where(t => t.Length > 0)
+                .Distinct()
+                .ToList();
+
+            _ = Task.Run(async () =>
+            {
+                foreach (var text in phrases)
+                {
+                    if (_disposed) return;
+                    try { await GetAudioFile(text).ConfigureAwait(false); } catch { }
+                }
+            });
+        }
+
+        /// <summary>
+        /// Speak text. The returned task completes when playback ends (or is stopped).
+        /// Callers that must not wait, such as the timer tick, can discard the task.
         /// </summary>
         public async Task Speak(string text)
         {
@@ -53,78 +85,88 @@ namespace TabataTimer.Services
 
             try
             {
-                _synth.Voice = _voice ?? SpeechSynthesizer.DefaultVoice;
-                var stream = await _synth.SynthesizeTextToStreamAsync(text);
+                string path = await GetAudioFile(text.Trim()).ConfigureAwait(false);
+                if (_disposed) return;
 
-                using var memoryStream = new MemoryStream();
-                int streamSize = (int)stream.Size;
-                var buffer = new byte[streamSize];
-                int bytesRead = 0;
-                int totalRead;
-                while ((totalRead = stream.AsStreamForRead().Read(buffer, bytesRead, streamSize - bytesRead)) > 0)
-                {
-                    bytesRead += totalRead;
-                }
-                memoryStream.Write(buffer, 0, bytesRead);
-                memoryStream.Position = 0;
-
-                var tempPath = Path.Combine(Path.GetTempPath(), $"TabataTts_{Guid.NewGuid()}.wav");
-                await File.WriteAllBytesAsync(tempPath, memoryStream.ToArray()).ConfigureAwait(false);
-
-                EnsurePlaybackThread();
-                _playerDispatcher?.Invoke(() => PlayWav(tempPath));
+                var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                double volume = _volume;
+                _playback.Post(() => PlayWav(path, volume, done));
+                await done.Task.ConfigureAwait(false);
             }
             catch { /* never crash the timer over TTS */ }
         }
 
-        /// <summary>
-        /// Ensure the dedicated playback thread and dispatcher exist and are running.
-        /// Thread-safety: Interlocked handles the rare race where two calls racing
-        /// EnsurePlaybackThread might create two threads; the first one wins and the
-        /// second becomes eligible for GC.
-        /// </summary>
-        private void EnsurePlaybackThread()
+        /// <summary>Returns the cached WAV file for a phrase, synthesizing it if needed.</summary>
+        private Task<string> GetAudioFile(string text)
         {
-            if (_playerDispatcher != null)
-                return;
+            var voice = _voice ?? SpeechSynthesizer.DefaultVoice;
+            string key = $"{voice.Id}\n{text}";
 
-            var t = new Thread(() =>
-            {
-                // CurrentDispatcher is thread-local — capture it so we can pass it back
-                _playerDispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
-                System.Windows.Threading.Dispatcher.Run();
-            })
-            {
-                IsBackground = true,
-                Name = "TtsService.Playback"
-            };
-            t.SetApartmentState(ApartmentState.STA);
-            t.Start();
+            var entry = _cache.GetOrAdd(key, _ => new Lazy<Task<string>>(() => Synthesize(voice, text)));
+            var task = entry.Value;
 
-            // Block until the thread has stored the dispatcher reference.
-            // This is only called from Speak() which is already async, so blocking
-            // the call site (not the UI thread) is acceptable.
-            t.Join(500);
+            // Don't keep failed syntheses in the cache, so a later call can retry.
+            if (task.IsFaulted || task.IsCanceled)
+                _cache.TryRemove(new KeyValuePair<string, Lazy<Task<string>>>(key, entry));
+
+            return task;
         }
 
-        private void PlayWav(string tempPath)
+        private async Task<string> Synthesize(VoiceInformation voice, string text)
         {
-            MediaPlayer? player = null;
+            // SpeechSynthesizer is not safe for overlapping calls: run one at a time.
+            await _synthLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                player = new MediaPlayer { Volume = _volume };
-                player.MediaEnded += (s, e) =>
+                if (_disposed) throw new ObjectDisposedException(nameof(TtsService));
+
+                _synth.Voice = voice;
+                using var stream = await _synth.SynthesizeTextToStreamAsync(text);
+
+                var path = Path.Combine(Path.GetTempPath(), $"TabataTts_{Guid.NewGuid():N}.wav");
+                using (var input = stream.AsStreamForRead())
+                using (var output = File.Create(path))
                 {
-                    player?.Close();
-                    try { File.Delete(tempPath); } catch { }
-                };
-                player.Open(new Uri(tempPath));
-                player.Play();
+                    await input.CopyToAsync(output).ConfigureAwait(false);
+                }
+                return path;
             }
-            catch
+            finally
             {
-                try { player?.Close(); } catch { }
-                try { File.Delete(tempPath); } catch { }
+                _synthLock.Release();
+            }
+        }
+
+        // Runs on the playback thread.
+        private void PlayWav(string path, double volume, TaskCompletionSource done)
+        {
+            if (_disposed) { done.TrySetResult(); return; }
+
+            var player = new MediaPlayer { Volume = volume };
+            _active[player] = done;
+
+            player.MediaEnded += (s, e) => Finish(player);
+            player.MediaFailed += (s, e) => Finish(player);
+
+            player.Open(new Uri(path, UriKind.Absolute));
+            player.Play();
+        }
+
+        // Runs on the playback thread.
+        private void Finish(MediaPlayer player)
+        {
+            try { player.Close(); } catch { }
+            if (_active.Remove(player, out var done))
+                done.TrySetResult();
+        }
+
+        // Runs on the playback thread.
+        private void StopAll()
+        {
+            foreach (var player in _active.Keys.ToList())
+            {
+                try { player.Stop(); } catch { }
+                Finish(player);
             }
         }
 
@@ -132,17 +174,32 @@ namespace TabataTimer.Services
         public void Stop()
         {
             if (_disposed) return;
-            // With WinRT TTS there's no mid-stream cancellation.
-            // The next Speak call will naturally overlap/cut off the previous audio.
+            _playback.Post(StopAll);
         }
 
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            try { _synth.Dispose(); } catch { }
 
-            _playerDispatcher?.InvokeShutdown();
+            // Stop playback (releasing file locks) before deleting the cached files.
+            _playback.Invoke(StopAll, TimeSpan.FromSeconds(2));
+            _playback.Dispose();
+
+            foreach (var entry in _cache.Values)
+            {
+                if (entry.IsValueCreated && entry.Value.IsCompletedSuccessfully)
+                {
+                    try { File.Delete(entry.Value.Result); } catch { }
+                }
+            }
+            _cache.Clear();
+
+            // Wait for any synthesis in progress before disposing the synthesizer.
+            if (_synthLock.Wait(TimeSpan.FromSeconds(2)))
+            {
+                try { _synth.Dispose(); } catch { }
+            }
 
             GC.SuppressFinalize(this);
         }
