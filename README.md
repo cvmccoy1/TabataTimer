@@ -147,8 +147,8 @@ The Wait phase is skipped when Wait to Start is 0. The Round counter increments 
 | Button | Behavior |
 |---|---|
 | Start | Begins the sequence from the beginning |
-| Pause | Freezes the timer; label changes to Resume to continue |
-| Stop | Stops and fully resets to the initial state |
+| Pause | Freezes the timer and cuts off any speech in progress; label changes to Resume to continue |
+| Stop | Stops, cuts off any speech in progress, and fully resets to the initial state |
 | Exit | Stops the timer and closes the Timer window |
 
 #### Audio — Tones
@@ -159,7 +159,7 @@ The Wait phase is skipped when Wait to Start is 0. The Round counter increments 
 | End of phase transition | Double beep (660 Hz x2) |
 | Workout fully complete | Ascending three-tone fanfare (C5, E5, G5) |
 
-Tones are synthesized in memory as PCM WAV data and played via WPF `MediaPlayer`, which correctly routes audio to the Windows default output device including HDMI and Bluetooth.
+Tones are synthesized as PCM WAV files when the Timer window opens and played via WPF `MediaPlayer`, which correctly routes audio to the Windows default output device including HDMI and Bluetooth. Each tone's player is opened once up front and reused, so tones start on the second with no load delay.
 
 #### Audio — TTS Call-Outs
 
@@ -183,6 +183,8 @@ A sequence can be configured to announce the current exercise aloud at the start
 **Voice Selection** — any installed Windows TTS voice can be chosen; a **Test** button previews the selected voice. The chosen voice is stored per-sequence.
 
 **Timing** — the exercise name is spoken 2 seconds after entering each Work or Rest phase, so the announcement does not overlap with the end-of-phase beep of the preceding phase.
+
+**Pre-synthesis** — when the Timer window opens, every exercise in the sequence's Call Out list (plus "Switch" and "Workout complete. Great job!") is synthesized in the background and cached, so call-outs play immediately instead of waiting for speech to be generated. Speech never delays the countdown or the warning beeps.
 
 #### Volume and Warning Beep
 
@@ -241,10 +243,11 @@ TabataTimer/
     │   │   ├── ICallOutEngine.cs
     │   │   ├── ISettingsManager.cs
     │   │   └── ITtsService.cs
-    │   ├── AudioService.cs              <- PCM WAV tone synthesis and MediaPlayer playback
+    │   ├── AudioService.cs              <- PCM WAV tone synthesis and reusable MediaPlayer playback
     │   ├── CallOutEngine.cs             <- Exercise selection logic (Follow/Repeat/Random modes)
+    │   ├── MediaPlaybackThread.cs       <- Long-lived STA thread + Dispatcher that owns MediaPlayers
     │   ├── SettingsManager.cs           <- JSON persistence to %APPDATA%
-    │   ├── TtsService.cs                <- Windows.Media.SpeechSynthesis TTS playback
+    │   ├── TtsService.cs                <- Windows.Media.SpeechSynthesis TTS with phrase caching
     │   └── WindowLayoutService.cs       <- Window position/size helpers
     ├── Converters/
     │   ├── BoolToVisibilityConverter.cs <- bool → Visibility (supports ConverterParameter=Invert)
@@ -281,9 +284,11 @@ TTS uses `Windows.Media.SpeechSynthesis` (WinRT API), available directly in .NET
 
 **Button styles** — defined in `App.xaml`. Available styles: `AccentButton` (orange-red), `GreenButton`, `BlueButton`, `YellowButton`, `RedButton`, `CyanButton` (used for NEW FOLDER), `GhostButton`. All share `BaseButtonStyle` with a rounded template and pressed/disabled triggers.
 
-**Audio routing** — `AudioService` uses WPF `MediaPlayer` on a dedicated STA background thread. `Console.Beep()` and `SoundPlayer` were intentionally avoided as they use legacy Windows audio APIs that ignore the current default output device and fail silently on HDMI, Bluetooth, and Remote Desktop sessions.
+**Audio routing** — `AudioService` and `TtsService` use WPF `MediaPlayer`. `Console.Beep()` and `SoundPlayer` were intentionally avoided as they use legacy Windows audio APIs that ignore the current default output device and fail silently on HDMI, Bluetooth, and Remote Desktop sessions.
 
-**TTS implementation** — `TtsService` uses the WinRT `SpeechSynthesizer` API. Speech is synthesized to a WAV stream, saved to a temp file, and played back via `MediaPlayer` on a background STA thread. The `CallOutEngine` manages the Follow/Repeat/Random selection logic and feeds text to `TtsService`.
+**Audio threading** — each service owns a `MediaPlaybackThread`: one STA thread running a `Dispatcher` loop for the life of the Timer window. Every `MediaPlayer` is created on that thread and stays referenced until its sound ends. Creating players on short-lived threads, or letting them go unreferenced, makes sounds start late or get cut off when the garbage collector runs. `AudioService` opens one player per tone at startup and replays it with `Stop()` + `Play()`.
+
+**TTS implementation** — `TtsService` uses the WinRT `SpeechSynthesizer` API. Each phrase is synthesized once to a temp WAV file (`TabataTts_*.wav`) and cached by voice and text; synthesis is serialized because `SpeechSynthesizer` does not support overlapping calls. `Prepare()` pre-synthesizes phrases in the background, `Speak()` returns a task that completes when playback ends, and `Stop()` cuts off any speech in progress. `TimerWindowViewModel` calls `Speak()` without awaiting it so the timer tick is never delayed. The `CallOutEngine` manages the Follow/Repeat/Random selection logic and feeds text to `TtsService`. Temp files are deleted when the Timer window closes.
 
 **Remote Desktop audio** — if running over RDP, ensure the session is configured with "Play on this computer" under Local Resources, and that the Windows Audio and Windows Audio Endpoint Builder services are running on the remote machine. Group Policy on domain-joined machines may also need "Allow audio and video playback redirection" set to Enabled or Not Configured.
 
