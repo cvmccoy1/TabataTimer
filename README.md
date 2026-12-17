@@ -8,6 +8,10 @@ A standalone WPF desktop application for Tabata and custom interval training. Cr
   <img src="docs/images/timer-window.png" alt="Timer screen during a Work phase with an exercise call-out" width="320">
 </p>
 
+<p align="center">
+  <img src="docs/images/edit-sequence-window.png" alt="Sequence Editor with timing sliders and a Call Out list in Repeat mode" width="560">
+</p>
+
 ---
 
 ## Requirements
