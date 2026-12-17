@@ -61,6 +61,14 @@
 - The timer tick must never `await` audio: call `_ = _tts.Speak(...)` fire-and-forget so the countdown, warning beeps and phase changes stay on the second
 - `Dispose` closes players on the playback thread before deleting temp files (players hold file locks)
 
+### Unit Tests
+- xUnit project at `TabataTimer.Tests/` (repo root, beside the app folder — not inside `TabataTimer/`, whose csproj compiles every `.cs` under it); both projects are in `TabataTimer/TabataTimer.sln`
+- Run with `dotnet test TabataTimer/TabataTimer.sln`
+- The test project must stay `win-x64` + `SelfContained` to reference the self-contained app exe (otherwise NETSDK1151)
+- `TimerWindowViewModel.Tick()` is `internal` (via `InternalsVisibleTo`) so tests advance the timer one second at a time without a `DispatcherTimer`
+- Use the fakes in `TabataTimer.Tests/Fakes` (`FakeAudioService`, `FakeTtsService`, `FakeSettingsManager`) instead of real audio, speech or disk settings; `MainWindowViewModel` dialogs are injected as delegates
+- Avoid code paths that show a `MessageBox` (folder/sequence delete, full Repeat list, removing the last Repeat entry): they block a test run
+
 ## Notes
 - CallOut exercises support comma-separated multiple exercises per slot; when a slot has multiple options, `CallOutEngine.PickFromSlot` picks **randomly** using a global `_usedExercises` `HashSet<string>` shared across all slots — an option is excluded until all options in that slot have been used, then that slot's options are cleared from the set and the cycle restarts
 - TTS service uses Windows Speech API (WinRT `SpeechSynthesizer`) for exercise name announcement

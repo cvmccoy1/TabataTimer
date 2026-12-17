@@ -2,6 +2,12 @@
 
 A standalone WPF desktop application for Tabata and custom interval training. Create, manage, and run any number of named interval sequences, each with configurable wait, repeat, work, and rest times — optionally with spoken exercise call-outs via Windows text-to-speech. Sequences can be organised into a hierarchical folder structure for easy browsing.
 
+<p align="center">
+  <img src="docs/images/main-window.png" alt="Main screen with folders and sequence cards" width="560">
+  &nbsp;
+  <img src="docs/images/timer-window.png" alt="Timer screen during a Work phase with an exercise call-out" width="320">
+</p>
+
 ---
 
 ## Requirements
@@ -17,7 +23,7 @@ A standalone WPF desktop application for Tabata and custom interval training. Cr
 ## Building
 
 ### Option A — Visual Studio 2022
-1. Open `TabataTimer\TabataTimer.csproj` in Visual Studio 2022
+1. Open `TabataTimer\TabataTimer.sln` in Visual Studio 2022 (it contains the app and the test project)
 2. NuGet packages restore automatically on first open
 3. Press **F5** to run, or **Build → Publish** to produce a standalone executable
 
@@ -28,6 +34,29 @@ Run `build.bat` from the project root. The self-contained single-file executable
 cd C:\git\TabataTimer
 build.bat
 ```
+
+---
+
+## Running Tests
+
+Unit tests live in `TabataTimer.Tests` (xUnit). Run them from **Test → Test Explorer** in Visual Studio, or from the command line:
+
+```cmd
+cd C:\git\TabataTimer
+dotnet test TabataTimer\TabataTimer.sln
+```
+
+| Test class | Covers |
+|---|---|
+| `CallOutEngineTests` | Follow / Repeat / Random selection, multi-option slots, `*` mid-work marker |
+| `TimerWindowViewModelTests` | Phase flow, round counting, warning / phase-end / final beeps, call-outs, Pause / Stop / Exit, volume |
+| `MainWindowViewModelTests` | Folder navigation, breadcrumbs, folder and sequence create / copy / edit / move, drag-drop reordering |
+| `EditSequenceWindowViewModelTests` | Field validation, duplicate names, OK / Cancel results, Call Out list add / remove / reorder |
+| `SettingsManagerTests` | JSON save / load round-trip, missing and corrupt settings files |
+| `TabataSequenceTests` | Time and total-duration display formatting |
+| `ConverterTests` | `BoolToVisibilityConverter` and `EnumToBoolConverter` |
+
+The timer tests drive `TimerWindowViewModel.Tick()` directly (exposed to the test project with `InternalsVisibleTo`) and use fake audio and TTS services from `TabataTimer.Tests/Fakes`, so they run instantly and make no sound.
 
 ---
 
@@ -218,7 +247,12 @@ TabataTimer/
 ├── build.bat                            <- Command-line build and publish script
 ├── README.md                            <- This file
 ├── CLAUDE.md                            <- AI assistant conventions for this project
+├── docs/images/                         <- README screenshots
+├── TabataTimer.Tests/                   <- xUnit test project (see Running Tests)
+│   ├── Fakes/                           <- Fake audio, TTS and settings services
+│   └── *Tests.cs                        <- One test class per service / ViewModel
 └── TabataTimer/
+    ├── TabataTimer.sln                  <- Solution: app + tests
     ├── TabataTimer.csproj               <- Project file (.NET 8, WPF, win-x64, self-contained)
     ├── App.xaml / App.xaml.cs           <- Application entry point and global dark theme styles
     ├── Constants.cs                     <- All field min/max limits (single source of truth)

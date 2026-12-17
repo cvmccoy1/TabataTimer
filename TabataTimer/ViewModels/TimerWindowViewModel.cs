@@ -247,7 +247,10 @@ public partial class TimerWindowViewModel : ViewModelBase, IDisposable
     }
 
     // ── Timer tick ──────────────────────────────────────────────────────────
-    private void Timer_Tick(object? sender, EventArgs e)
+    private void Timer_Tick(object? sender, EventArgs e) => Tick();
+
+    /// <summary>Advances the workout by one second. Internal so tests can drive the timer.</summary>
+    internal void Tick()
     {
         TotalSecondsElapsed++;
         TotalDisplay = FormatTime(TotalSecondsElapsed);
